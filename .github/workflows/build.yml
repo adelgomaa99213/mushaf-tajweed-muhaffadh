@@ -1,0 +1,116 @@
+name: Build Android (APK + AAB)
+
+# يعمل مع: (1) مشروع مرفوع مفكوكاً، أو (2) مشروع مرفوع كملف .zip داخل المستودع، وبأي اسم للمشروع أو للملف.
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: تحديد مجلد المشروع (وفك الضغط إن لزم)
+        run: |
+          set -e
+          if [ -f package.json ]; then
+            DIR="."
+          else
+            FOUND=""
+            while IFS= read -r z; do
+              if unzip -l "$z" | grep -qE 'package\.json$'; then FOUND="$z"; break; fi
+            done < <(find . -maxdepth 3 -iname '*.zip' -not -path './node_modules/*' | sort)
+            if [ -z "$FOUND" ]; then
+              # ربما المشروع داخل مجلد فرعي غير مضغوط
+              PKG=$(find . -maxdepth 3 -name package.json -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+              [ -n "$PKG" ] || { echo "::error::لم أجد package.json ولا ملف zip يحويه"; exit 1; }
+              DIR=$(dirname "$PKG")
+            else
+              echo "فك ضغط: $FOUND"
+              mkdir -p _unzipped && unzip -q -o "$FOUND" -d _unzipped
+              PKG=$(find _unzipped -name package.json -not -path '*/node_modules/*' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-)
+              DIR=$(dirname "$PKG")
+            fi
+          fi
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "مجلد المشروع: $DIR"
+
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+
+      - name: تثبيت الاعتماديات
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm install --no-audit --no-fund
+
+      - name: اختبارات الوحدات (إن وُجدت)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm test --if-present
+
+      - name: جلب بيانات المصحف والتحقق منها (إن وُجد السكربت)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run fetch-data --if-present
+
+      - name: بناء الويب
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run build
+
+      - name: إنشاء مشروع Android وتجهيز التوقيع
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          [ -d android ] || npx cap add android
+          if [ -f assets/icon-only.png ]; then
+            npx @capacitor/assets generate --android --iconBackgroundColor '#14532D' --iconBackgroundColorDark '#14532D' || echo "تخطّي توليد الأيقونات"
+          fi
+          npx cap sync android
+          if ! grep -q 'signingConfigs.release' android/app/build.gradle; then
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file(System.getenv("KEYSTORE_PATH") ?: "release.jks")
+                      storePassword System.getenv("KEYSTORE_PASSWORD")
+                      keyAlias System.getenv("KEY_ALIAS")
+                      keyPassword System.getenv("KEY_PASSWORD")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                      minifyEnabled false
+                  }
+              }
+          }
+          GRADLE
+          fi
+
+      - name: فكّ ترميز مفتاح التوقيع
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then echo "::error::السر KEYSTORE_BASE64 غير مضبوط. راجع SIGNING_GUIDE.md"; exit 1; fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: بناء APK و AAB موقّعين
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: رفع الملفات الناتجة
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build
+          path: |
+            ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/release/*.apk
+            ${{ env.PROJECT_DIR }}/android/app/build/outputs/bundle/release/*.aab

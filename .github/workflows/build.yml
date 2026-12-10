@@ -66,6 +66,8 @@ jobs:
           if [ -f assets/icon-only.png ]; then
             npx @capacitor/assets generate --android --iconBackgroundColor '#14532D' --iconBackgroundColorDark '#14532D' || echo "تخطّي توليد الأيقونات"
           fi
+          # أيقونات متكيفة (v26) تشير إلى مورد غير موجود → نحذفها ونعتمد صور الأيقونة العادية
+          rm -rf android/app/src/main/res/mipmap-anydpi-v26
           npx cap sync android
           if ! grep -q 'signingConfigs.release' android/app/build.gradle; then
           cat >> android/app/build.gradle <<'GRADLE'
